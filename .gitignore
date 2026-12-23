@@ -1,0 +1,9 @@
+text
+.env
+__pycache__/
+*.pyc
+fixtures.json
+leg_log.csv
+matches.csv
+team_form.csv
+*.log

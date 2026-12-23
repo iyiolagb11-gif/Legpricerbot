@@ -1,0 +1,428 @@
+"""
+telegram_bot.py -- Telegram wrapper around leg_pricer.py.
+
+Reads a Telegram bot token from the TELEGRAM_BOT_TOKEN environment
+variable (never hardcode or print it) and long-polls the Telegram Bot
+API getUpdates method using only the Python standard library
+(urllib.request, json, os, time). All football logic is reused from
+leg_pricer.py by import -- CLI modes there are unchanged.
+
+Commands:
+    /start     explain the commands
+    /today     fetch next-7-days fixtures, reply with first 10 matches
+    /standings fetch Championship standings, save team_form.csv,
+               reply with the top 10 form teams
+    /prepare   prepare 10 Championship matches into matches.csv and
+               ask the user to fill in the odds
+    /odds      save matches.csv from CSV rows sent in the message:
+               /odds then one home,away,odds_over,odds_under,
+               odds_exactly_2 row per line (exactly-2 may be blank);
+               all rows are validated before anything is saved
+    /price     price matches.csv + team_form.csv, reply with the
+               ranked table text and slip summary
+    /report    reply with the calibration report from leg_log.csv
+
+Any other message gets a short hint listing the commands. The
+football-data.org key (FOOTBALL_DATA_API_KEY) is also read from the
+environment by leg_pricer.py for /today and /standings -- never
+hardcoded or printed here either.
+
+Run:
+    set TELEGRAM_BOT_TOKEN=...        (Windows CMD)
+    $env:TELEGRAM_BOT_TOKEN = "..."   (PowerShell)
+    python telegram_bot.py
+"""
+
+import json
+import os
+import time
+import urllib.request
+
+import leg_pricer as lp
+
+TELEGRAM_TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
+MISSING_TOKEN_MESSAGE = (
+    "Missing TELEGRAM_BOT_TOKEN. Set it first, then run again."
+)
+MISSING_FOOTBALL_KEY_MESSAGE = (
+    "Missing FOOTBALL_DATA_API_KEY. Set it first, then run again."
+)
+UNKNOWN_MESSAGE = (
+    "Use /today, /standings, /prepare, /odds, /price or /report."
+)
+TELEGRAM_MESSAGE_LIMIT = 3500
+
+
+def _safe(text, token):
+    """Error text with the bot token scrubbed out (never log secrets)."""
+    text = str(text)
+    if token:
+        text = text.replace(token, "***")
+    return text
+
+
+def football_api_key():
+    """FOOTBALL_DATA_API_KEY from the environment ('' when unset)."""
+    return os.environ.get(lp.API_KEY_ENV_VAR, "").strip()
+
+
+# --- Telegram Bot API (urllib.request + json only) -----------------------
+
+def api_call(token, method, params=None, payload=None, timeout=40):
+    """Call a Telegram Bot API method; return the decoded JSON dict.
+
+    GET-style params (offset/timeout for getUpdates) go in the query
+    string; payloads (sendMessage) are sent as a JSON POST body.
+    The URL embeds the token, so callers must never print it -- use
+    _safe() on any error text.
+    """
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    if params:
+        query = "&".join(
+            f"{key}={value}" for key, value in params.items()
+        )
+        url = f"{url}?{query}"
+
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers)
+
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def split_message(text, limit=TELEGRAM_MESSAGE_LIMIT):
+    """Split long text into <=limit-char chunks on line boundaries."""
+    chunks = []
+    current = ""
+    for line in str(text).splitlines() or [""]:
+        if len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+        if current and len(current) + 1 + len(line) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+    if current or not chunks:
+        chunks.append(current)
+    return chunks
+
+
+def send_message(token, chat_id, text):
+    """Send plain-text message(s), splitting long text if needed."""
+    for chunk in split_message(text):
+        api_call(
+            token,
+            "sendMessage",
+            payload={"chat_id": chat_id, "text": chunk},
+        )
+
+
+# --- Commands (reuse leg_pricer.py logic) --------------------------------
+
+def command_start():
+    return (
+        "Football Over 1.5 leg pricer bot.\n"
+        "Commands:\n"
+        "/today - next 7 days fixtures (first 10)\n"
+        "/standings - Championship form table (top 10)\n"
+        "/prepare - build matches.csv with 10 Championship matches\n"
+        "/odds - send odds CSV rows to save matches.csv\n"
+        "/price - rank matches.csv legs and show the slip\n"
+        "/report - calibration report from leg_log.csv"
+    )
+
+
+def command_today():
+    api_key = football_api_key()
+    if not api_key:
+        return MISSING_FOOTBALL_KEY_MESSAGE
+
+    today = lp.datetime.date.today()
+    date_from = today.isoformat()
+    date_to = (today + lp.datetime.timedelta(days=7)).isoformat()
+    result = lp.fetch_upcoming_matches(
+        api_key, date_from, date_to, limit=10
+    )
+    if result is None:
+        return (
+            "Could not fetch fixtures. "
+            "Check FOOTBALL_DATA_API_KEY and try again."
+        )
+    _status_code, all_matches, scheduled_first_10 = result
+
+    with open(lp.FIXTURES_FILE, "w", encoding="utf-8") as f:
+        json.dump(all_matches, f, indent=2)
+
+    if not scheduled_first_10:
+        return "No scheduled matches found in the next 7 days."
+    lines = ["Upcoming matches (first 10 scheduled):"]
+    for fixture in scheduled_first_10:
+        lines.append(
+            f"{fixture['date']} | {fixture['competition']} | "
+            f"{fixture['home_team']} vs {fixture['away_team']}"
+        )
+    return "\n".join(lines)
+
+
+def command_standings():
+    api_key = football_api_key()
+    if not api_key:
+        return MISSING_FOOTBALL_KEY_MESSAGE
+
+    result = lp.fetch_standings(api_key, "ELC")
+    if result is None:
+        return (
+            "Could not fetch Championship standings. "
+            "Check FOOTBALL_DATA_API_KEY and try again."
+        )
+    _status_code, rows = result
+    if not rows:
+        return "No standings found for Championship (ELC)."
+
+    lp.save_team_form(rows)
+    lines = ["Top 10 Championship form (saved to team_form.csv):"]
+    for number, row in enumerate(rows[:10], start=1):
+        lines.append(
+            f"{number}. {row['team']} | "
+            f"GF {row['goals_for_per_game']:.3f} | "
+            f"GA {row['goals_against_per_game']:.3f}"
+        )
+    return "\n".join(lines)
+
+
+def command_prepare():
+    if not os.path.exists(lp.FIXTURES_FILE):
+        return "No fixtures.json yet. Send /today first."
+    fixtures = lp.load_fixtures()
+    if not fixtures:
+        return "No fixtures.json yet. Send /today first."
+
+    selected = lp.prepare_matches(fixtures, "Championship", 10)
+    if not selected:
+        return (
+            "No Championship matches in fixtures.json. "
+            "Send /today to refresh fixtures."
+        )
+
+    lines = [f"Prepared {len(selected)} match(es) in matches.csv:"]
+    for number, match in enumerate(selected, start=1):
+        lines.append(f"{number}. {match['home']} vs {match['away']}")
+    lines.append(
+        "Now fill odds_over, odds_under and odds_exactly_2 "
+        "in matches.csv, then send /price."
+    )
+    return "\n".join(lines)
+
+
+def command_price():
+    if not os.path.exists(lp.MATCHES_FILE):
+        return "No matches.csv yet. Send /prepare first."
+
+    results, _consider, slip = lp.price_matches_from_files()
+    if not results:
+        return (
+            "No matches could be priced. Fill odds in matches.csv "
+            "(blank odds rows are skipped) and check team names "
+            "match team_form.csv, then try /price again."
+        )
+
+    lines = ["Ranked Over 1.5 legs:"]
+    for rank, result in enumerate(results, start=1):
+        lines.append(
+            f"{rank}. {result['match']} | "
+            f"prob {result['final_probability']:.4f} | "
+            f"odds {result['bookmaker_odds']:.2f} | "
+            f"edge {result['edge']:+.4f} | {result['decision']}"
+        )
+
+    if slip:
+        lines.append("")
+        lines.append("Slip:")
+        lines.append(f"legs: {slip['legs']}")
+        lines.append(f"combined_odds: {slip['combined_odds']:.4f}")
+        lines.append(
+            f"combined_probability: {slip['combined_probability']:.4f}"
+        )
+        lines.append(
+            f"break_even_probability: "
+            f"{slip['break_even_probability']:.4f}"
+        )
+        lines.append(f"slip_edge: {slip['slip_edge']:+.4f}")
+        lines.append(f"recommendation: {slip['recommendation']}")
+    else:
+        lines.append("No slip. No strong legs. Do not force a ticket.")
+    return "\n".join(lines)
+
+
+def command_report():
+    lines = lp.report_lines()
+    return "\n".join(lines) if lines else "No logged legs yet."
+
+
+def _parse_odds_row(raw_line):
+    """Validate one /odds CSV row; return (row_dict, error_message).
+
+    Row shape (no header): home,away,odds_over,odds_under,odds_exactly_2
+    Exactly 5 columns are required. odds_over and odds_under must be
+    numbers above 1.0; odds_exactly_2 may be blank, but when present
+    must also be a number above 1.0. On success error_message is None.
+    """
+    fields = [field.strip() for field in raw_line.split(",")]
+    if len(fields) != 5:
+        return None, f"expected 5 columns, got {len(fields)}"
+    home, away, odds_over, odds_under, odds_exactly_2 = fields
+    if not home or not away:
+        return None, "home and away must not be blank"
+
+    for name, value in (
+        ("odds_over", odds_over),
+        ("odds_under", odds_under),
+    ):
+        if not value:
+            return None, f"{name} must not be blank"
+        try:
+            number = float(value)
+        except ValueError:
+            return None, f"{name} is not a number: {value!r}"
+        if number <= 1.0:
+            return None, f"{name} must be above 1.0: {value!r}"
+
+    if odds_exactly_2:
+        try:
+            number = float(odds_exactly_2)
+        except ValueError:
+            return None, (
+                f"odds_exactly_2 is not a number: {odds_exactly_2!r}"
+            )
+        if number <= 1.0:
+            return None, (
+                f"odds_exactly_2 must be above 1.0: {odds_exactly_2!r}"
+            )
+
+    row = {
+        "home": home,
+        "away": away,
+        "odds_over": odds_over,
+        "odds_under": odds_under,
+        "odds_exactly_2": odds_exactly_2,
+    }
+    return row, None
+
+
+def command_odds(text):
+    """Handle /odds: validate CSV rows, then save them to matches.csv.
+
+    The message is the /odds command followed by one
+    home,away,odds_over,odds_under,odds_exactly_2 row per line (no
+    header). Every row is validated first -- if any row is invalid,
+    the bad line and reason are replied and matches.csv is NOT
+    overwritten. Only when all rows pass are they saved (with the
+    header) to matches.csv.
+    """
+    data_lines = [
+        line.strip()
+        for line in text.splitlines()[1:]
+        if line.strip()
+    ]
+    if not data_lines:
+        return (
+            "Usage:\n"
+            "/odds\n"
+            "home,away,odds_over,odds_under,odds_exactly_2\n"
+            "One match per line; odds_exactly_2 may be blank."
+        )
+
+    rows = []
+    for number, raw_line in enumerate(data_lines, start=1):
+        row, error = _parse_odds_row(raw_line)
+        if error:
+            return (
+                f"Invalid odds line {number}: {raw_line}\n"
+                f"Reason: {error}\n"
+                "Nothing saved. Fix the line and send /odds again."
+            )
+        rows.append(row)
+
+    with open(lp.MATCHES_FILE, "w", newline="", encoding="utf-8") as f:
+        writer = lp.csv.DictWriter(f, fieldnames=lp.MATCHES_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return f"Saved {len(rows)} odds rows. Now send /price."
+
+
+COMMAND_HANDLERS = {
+    "/start": command_start,
+    "/today": command_today,
+    "/standings": command_standings,
+    "/prepare": command_prepare,
+    "/price": command_price,
+    "/report": command_report,
+}
+
+
+def handle_update(token, update):
+    """Handle one getUpdates entry; only command messages get replies."""
+    message = update.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    text = (message.get("text") or "").strip()
+    if chat_id is None or not text:
+        return
+
+    command = text.split()[0].split("@")[0].lower()
+    handler = COMMAND_HANDLERS.get(command)
+    if command == "/odds":
+        # /odds needs the full message text (command + CSV rows).
+        try:
+            reply_text = command_odds(text)
+        except Exception as exc:  # keep the bot alive on any failure
+            reply_text = f"Error: {_safe(exc, token)[:300]}"
+    elif handler is None:
+        reply_text = UNKNOWN_MESSAGE
+    else:
+        try:
+            reply_text = handler()
+        except Exception as exc:  # keep the bot alive on any failure
+            reply_text = f"Error: {_safe(exc, token)[:300]}"
+
+    send_message(token, chat_id, reply_text)
+
+
+def main():
+    token = os.environ.get(TELEGRAM_TOKEN_ENV, "").strip()
+    if not token:
+        print(MISSING_TOKEN_MESSAGE)
+        return
+
+    print("Telegram bot started. Send /start in the chat.")
+    offset = 0
+    while True:
+        try:
+            data = api_call(
+                token,
+                "getUpdates",
+                params={"offset": offset, "timeout": 30},
+                timeout=40,
+            )
+            for update in data.get("result") or []:
+                offset = update["update_id"] + 1
+                handle_update(token, update)
+        except KeyboardInterrupt:
+            print("Bot stopped.")
+            break
+        except Exception as exc:
+            print(f"Error: {_safe(exc, token)}")
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

@@ -36,6 +36,12 @@ Modes:
   football-data.org (API v4, default code ELC = Championship), derive
   each team's goals for/against per game, print the first 10 teams,
   and overwrite team_form.csv with the results (same env-var key).
+- results: fill blank result/profit cells in leg_log.csv from finished
+  football-data.org matches (same env-var key). Existing results are
+  never overwritten; the file is replaced atomically via a temp file.
+  Profit uses the row's stake column when present, otherwise an
+  assumed stake of 100 (stated in the summary). No staking is done --
+  this only records outcomes for calibration.
 
 In single mode, press Enter at any prompt to accept the sample default
 shown in [brackets]. Prompts are written to stderr, so stdout stays
@@ -66,6 +72,19 @@ MARKET_WEIGHT = 0.40
 
 # Only consider a bet when the edge is strictly above this threshold.
 EDGE_THRESHOLD = 0.03
+
+# --- Multi-market pricing (v9) -------------------------------------------
+# Market keys accepted by telegram /pricejson's new row format
+# (home,away,market,odds,odds_opposite). Over 1.5 ("over15") stays the
+# original market; the others are priced by build_result_market().
+MARKET_DISPLAY_NAMES = {
+    "over15": "Over 1.5",
+    "over25": "Over 2.5",
+    "btts": "BTTS Yes",
+    "home_draw_over15": "Double Chance & Over 1.5 (Home or Draw)",
+    "draw_away_over15": "Double Chance & Over 1.5 (Draw or Away)",
+}
+SUPPORTED_MARKETS = frozenset(MARKET_DISPLAY_NAMES)
 
 # --- Expected-goals estimator constants (multi mode) ---------------------
 # Team attack/defence rates are measured against a typical league team,
@@ -172,6 +191,65 @@ def prob_exactly_2(home_xg, away_xg):
         + poisson_pmf(1, home_xg) * poisson_pmf(1, away_xg)
         + poisson_pmf(0, home_xg) * poisson_pmf(2, away_xg)
     )
+
+
+def prob_over_2_5(home_xg, away_xg):
+    """Model probability of Over 2.5 goals (3 or more total goals).
+
+    Total goals are Poisson with lambda = home_xg + away_xg, so
+    P(Over 2.5) = 1 - P(0) - P(1) - P(2) for the total.
+    """
+    total_lambda = home_xg + away_xg
+    under = sum(poisson_pmf(k, total_lambda) for k in range(3))
+    return 1.0 - under
+
+
+def prob_btts_yes(home_xg, away_xg):
+    """Model probability that both teams score (BTTS Yes).
+
+    With independent Poisson goals: P(both >= 1)
+    = P(home >= 1) * P(away >= 1) = (1 - P_home(0)) * (1 - P_away(0)).
+    """
+    return (1.0 - poisson_pmf(0, home_xg)) * (
+        1.0 - poisson_pmf(0, away_xg)
+    )
+
+
+def prob_double_chance_over_1_5(home_xg, away_xg, selection):
+    """P(Double Chance & Over 1.5) for a home/draw or draw/away selection.
+
+    Sums the independent-Poisson scoreline grid (0..12 goals per team,
+    which covers essentially all probability mass) over scorelines
+    with total >= 2 and: home >= away ("home_draw_over15") or
+    away >= home ("draw_away_over15").
+    """
+    if selection not in ("home_draw_over15", "draw_away_over15"):
+        raise ValueError(f"Unknown double chance selection: {selection}")
+    probability = 0.0
+    for home_goals in range(13):
+        home_prob = poisson_pmf(home_goals, home_xg)
+        for away_goals in range(13):
+            if home_goals + away_goals < 2:
+                continue
+            if selection == "home_draw_over15" and home_goals < away_goals:
+                continue
+            if selection == "draw_away_over15" and away_goals < home_goals:
+                continue
+            probability += home_prob * poisson_pmf(away_goals, away_xg)
+    return probability
+
+
+def model_probability_for_market(market, home_xg, away_xg):
+    """Model (Poisson) probability for any supported market key."""
+    if market == "over15":
+        return prob_over_1_5(home_xg, away_xg)
+    if market == "over25":
+        return prob_over_2_5(home_xg, away_xg)
+    if market == "btts":
+        return prob_btts_yes(home_xg, away_xg)
+    if market in ("home_draw_over15", "draw_away_over15"):
+        return prob_double_chance_over_1_5(home_xg, away_xg, market)
+    raise ValueError(f"Unsupported market: {market}")
 
 
 # --- Market maths --------------------------------------------------------
@@ -294,7 +372,7 @@ def ask_mode():
     """
     while True:
         answer = _read_line(
-            "Mode: single, multi, report, api, standings or prepare? [multi]: "
+            "Mode: single, multi, report, api, standings, prepare or results? [multi]: "
         ).lower()
         if answer in ("", "multi", "m"):
             return "multi"
@@ -308,8 +386,10 @@ def ask_mode():
             return "standings"
         if answer in ("prepare", "p"):
             return "prepare"
+        if answer in ("results", "result"):
+            return "results"
         sys.stderr.write(
-            "  Please enter 'single', 'multi', 'report', 'api', 'standings' or 'prepare'.\n"
+            "  Please enter 'single', 'multi', 'report', 'api', 'standings', 'prepare' or 'results'.\n"
         )
 
 
@@ -435,6 +515,77 @@ def build_result(match, home_xg, away_xg, odds_over, odds_under,
         "final_probability": round(final_probability, 4),
         "fair_price": round(fair_price, 4),
         "bookmaker_odds": odds_over,
+        "edge": round(edge, 4),
+        "decision": decision,
+        "reason": reason,
+    }
+
+
+def build_result_market(match, home_xg, away_xg, market, odds,
+                        odds_opposite=None):
+    """Price one leg in any supported market; return the result dict.
+
+    Same maths as build_result() (Over 1.5, unchanged): Poisson model
+    probability, market probability by stripping the bookmaker margin
+    against the opposite odds when provided, 60/40 blend, fair price
+    = 1/final, edge = final*odds-1, "consider" only when edge > 0.03.
+
+    When opposite odds are NOT provided, margin stripping is not
+    possible, so market_probability = 1/odds (raw implied probability,
+    margin included) and the reason clearly says so.
+
+    The reason here is one short plain-English sentence (plus the
+    margin note when applicable) -- unlike build_result()'s longer
+    CLI reason with the Exactly-2 cross-check.
+    """
+    if market not in SUPPORTED_MARKETS:
+        raise ValueError(f"Unsupported market: {market}")
+    if odds <= 1.0:
+        raise ValueError("odds must be greater than 1.0")
+    if odds_opposite is not None and odds_opposite <= 1.0:
+        raise ValueError("opposite odds must be greater than 1.0")
+
+    model_probability = model_probability_for_market(
+        market, home_xg, away_xg
+    )
+    margin_stripped = odds_opposite is not None
+    if margin_stripped:
+        market_probability = strip_margin(odds, odds_opposite)
+    else:
+        market_probability = 1.0 / odds
+
+    final_probability = combine_probabilities(
+        model_probability, market_probability
+    )
+    fair_price = 1.0 / final_probability
+    edge = final_probability * odds - 1.0
+    decision = "consider" if edge > EDGE_THRESHOLD else "skip"
+
+    if decision == "consider":
+        reason = (
+            f"Edge {edge:+.4f} is above the {EDGE_THRESHOLD} threshold."
+        )
+    else:
+        reason = (
+            f"Edge {edge:+.4f} is not above the {EDGE_THRESHOLD} "
+            "threshold."
+        )
+    if not margin_stripped:
+        reason += (
+            " Market probability uses 1/odds because opposite odds "
+            "were not provided (margin stripping was not possible)."
+        )
+
+    return {
+        "match": match,
+        "market": MARKET_DISPLAY_NAMES[market],
+        "home_xg": round(home_xg, 4),
+        "away_xg": round(away_xg, 4),
+        "model_probability": round(model_probability, 4),
+        "market_probability": round(market_probability, 4),
+        "final_probability": round(final_probability, 4),
+        "fair_price": round(fair_price, 4),
+        "bookmaker_odds": odds,
         "edge": round(edge, 4),
         "decision": decision,
         "reason": reason,
@@ -954,6 +1105,316 @@ def price_matches_from_files():
     ]
     slip = build_slip(consider_results) if consider_results else None
     return results, consider_results, slip
+
+
+# --- Result updater (results mode / telegram /results) -------------------
+
+def _normalize_team_name(name):
+    """Lowercase team name without trailing FC/AFC/SC suffix, for matching.
+
+    Log rows store API names (e.g. "Middlesbrough FC") and the API
+    returns the same names, so this is only a safety net for minor
+    suffix differences -- exact names always match first.
+    """
+    normalized = str(name or "").strip().lower()
+    for suffix in (" fc", " afc", " sc"):
+        if normalized.endswith(suffix):
+            normalized = normalized[: -len(suffix)].strip()
+            break
+    return normalized
+
+
+def _leg_outcome(market, home_goals, away_goals):
+    """Win/loss for a logged leg given the finished score.
+
+    Over 1.5: win when total goals >= 2. Over 2.5: >= 3. BTTS Yes:
+    both teams scored. Double Chance & Over 1.5: total >= 2 and the
+    selected side (inferred from the market label) did not lose.
+    Unknown/blank market labels fall back to the Over 1.5 rule.
+    """
+    market_text = str(market or "").lower()
+    total = home_goals + away_goals
+    if "over 2.5" in market_text:
+        won = total >= 3
+    elif "btts" in market_text:
+        won = home_goals >= 1 and away_goals >= 1
+    elif "away" in market_text and "double" in market_text:
+        won = total >= 2 and away_goals >= home_goals
+    elif "double" in market_text:
+        won = total >= 2 and home_goals >= away_goals
+    else:  # Over 1.5 (and anything unrecognised)
+        won = total >= 2
+    return "win" if won else "loss"
+
+
+def fetch_finished_matches(api_key, date_from, date_to):
+    """Fetch matches in a date window; return finished ones with scores.
+
+    GET /v4/matches?dateFrom=...&dateTo=... (same stdlib urllib style
+    as fetch_upcoming_matches; key from the caller, never printed).
+    Returns a list of {"date", "home", "away", "home_goals",
+    "away_goals", "status"} for FINISHED/AWARDED matches with a
+    full-time score, or None if the request/response fails.
+    """
+    query = urllib.parse.urlencode(
+        {"dateFrom": date_from, "dateTo": date_to}
+    )
+    url = f"{FOOTBALL_DATA_MATCHES_URL}?{query}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "X-Auth-Token": api_key,
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            raw_body = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        print(f"API status code: {exc.code}")
+        print(
+            f"Error: football-data.org request failed "
+            f"(HTTP {exc.code}). Check your API key."
+        )
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"Error: could not reach football-data.org ({exc}).")
+        return None
+
+    try:
+        data = json.loads(raw_body)
+    except json.JSONDecodeError:
+        print("Error: football-data.org returned invalid JSON.")
+        return None
+
+    finished = []
+    for match in data.get("matches") or []:
+        if match.get("status") not in ("FINISHED", "AWARDED"):
+            continue
+        score = (match.get("score") or {}).get("fullTime") or {}
+        home_goals = score.get("home")
+        away_goals = score.get("away")
+        if home_goals is None or away_goals is None:
+            continue
+        finished.append(
+            {
+                "date": match.get("utcDate") or "",
+                "home": (match.get("homeTeam") or {}).get("name") or "",
+                "away": (match.get("awayTeam") or {}).get("name") or "",
+                "home_goals": int(home_goals),
+                "away_goals": int(away_goals),
+                "status": match.get("status") or "",
+            }
+        )
+    return finished
+
+
+def _parse_log_date(raw):
+    """Parse an ISO log date (YYYY-MM-DD); return a date or None."""
+    try:
+        return datetime.date.fromisoformat(str(raw or "").strip()[:10])
+    except ValueError:
+        return None
+
+
+def _find_finished_score(finished, home, away, log_date):
+    """Find the finished match for a logged leg, or None.
+
+    Teams must match (normalized names, same home/away orientation).
+    Where several meetings exist, prefer the earliest match on/after
+    the log date, otherwise the latest one available.
+    """
+    candidates = [
+        match
+        for match in finished
+        if _normalize_team_name(match["home"])
+        == _normalize_team_name(home)
+        and _normalize_team_name(match["away"])
+        == _normalize_team_name(away)
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda match: match["date"])
+    if log_date is not None:
+        for match in candidates:
+            match_date = _parse_log_date(match["date"])
+            if match_date is not None and match_date >= log_date:
+                return match
+    return candidates[-1]
+
+
+def _log_summary(rows):
+    """Summary stats over leg_log rows (completed = result win/loss)."""
+    wins = losses = 0
+    completed_final = []
+    total_profit = 0.0
+    for row in rows:
+        result = str(row.get("result") or "").strip().lower()
+        if result in ("win", "won", "w"):
+            wins += 1
+        elif result in ("loss", "lost", "l"):
+            losses += 1
+        else:
+            continue
+        try:
+            completed_final.append(float(row.get("final_probability")))
+        except (TypeError, ValueError):
+            pass
+        try:
+            total_profit += float(row.get("profit"))
+        except (TypeError, ValueError):
+            pass
+    completed = wins + losses
+    average_final = (
+        sum(completed_final) / len(completed_final)
+        if completed_final
+        else 0.0
+    )
+    hit_rate = wins / completed if completed else 0.0
+    return {
+        "wins": wins,
+        "losses": losses,
+        "completed": completed,
+        "hit_rate": hit_rate,
+        "total_profit": total_profit,
+        "average_final_probability": average_final,
+        "calibration_gap": hit_rate - average_final,
+    }
+
+
+def update_results_from_api(api_key):
+    """Fill blank leg_log results from finished API matches.
+
+    Reads leg_log.csv; rows that already have a result are never
+    touched. For each blank row, looks for a finished match with the
+    same teams (date used as a tie-breaker where possible) in the
+    window from the earliest blank log date to today. Found legs get
+    result win/loss (see _leg_outcome) and profit: stake*(odds-1) for
+    a win, -stake for a loss, using the row's stake column when present
+    and valid, otherwise an assumed stake of 100 (stated in the
+    summary). Not-found/not-finished legs stay blank (pending).
+
+    The updated file is written to a temp file first and atomically
+    replaced (os.replace), so leg_log.csv is never half-written.
+
+    Returns summary lines (list of str) for CLI/telegram display, or
+    None when no log file exists or the API fetch fails.
+    """
+    if not os.path.exists(LOG_FILE) or os.path.getsize(LOG_FILE) == 0:
+        return [f"No {LOG_FILE} found. Save a leg first, then run results."]
+
+    with open(LOG_FILE, newline="", encoding="utf-8-sig") as csv_file:
+        reader = csv.DictReader(csv_file)
+        fieldnames = reader.fieldnames or list(LOG_FIELDS)
+        rows = []
+        for row in reader:
+            if row is None:
+                continue
+            row.pop(None, None)
+            if all(
+                value is None or str(value).strip() == ""
+                for value in row.values()
+            ):
+                continue
+            rows.append(row)
+
+    blank_rows = [
+        row for row in rows if not str(row.get("result") or "").strip()
+    ]
+
+    updated = 0
+    assumed_stake_used = False
+    if blank_rows:
+        log_dates = [
+            parsed
+            for parsed in (
+                _parse_log_date(row.get("date")) for row in blank_rows
+            )
+            if parsed is not None
+        ]
+        today = datetime.date.today()
+        date_from = min(log_dates).isoformat() if log_dates else today.isoformat()
+        finished = fetch_finished_matches(api_key, date_from, today.isoformat())
+        if finished is None:
+            return None
+
+        for row in blank_rows:
+            home, _, away = str(row.get("match") or "").partition(" vs ")
+            match = _find_finished_score(
+                finished, home, away, _parse_log_date(row.get("date"))
+            )
+            if match is None:
+                continue  # pending / not found -- leave blank
+
+            outcome = _leg_outcome(
+                row.get("market"),
+                match["home_goals"],
+                match["away_goals"],
+            )
+
+            stake = None
+            if "stake" in fieldnames:
+                try:
+                    stake = float(row.get("stake"))
+                except (TypeError, ValueError):
+                    stake = None
+            if stake is None:
+                stake = 100.0
+                assumed_stake_used = True
+
+            try:
+                odds = float(row.get("bookmaker_odds"))
+            except (TypeError, ValueError):
+                continue  # cannot compute profit -- leave blank
+
+            profit = stake * (odds - 1.0) if outcome == "win" else -stake
+            row["result"] = outcome
+            row["profit"] = f"{profit:.2f}"
+            updated += 1
+
+    if updated:
+        tmp_file = LOG_FILE + ".tmp"
+        with open(tmp_file, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(
+                f, fieldnames=fieldnames, extrasaction="ignore"
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(tmp_file, LOG_FILE)
+
+    summary = _log_summary(rows)
+    pending = len(rows) - summary["completed"]
+    lines = [
+        "Results updater summary:",
+        f"Updated legs: {updated}",
+        f"Pending legs: {pending}",
+        f"Wins: {summary['wins']}",
+        f"Losses: {summary['losses']}",
+        f"Hit rate: {summary['hit_rate']:.4f}",
+        f"Total profit: {summary['total_profit']:.2f}",
+        "Average final_probability: "
+        f"{summary['average_final_probability']:.4f}",
+        f"Calibration gap: {summary['calibration_gap']:+.4f}",
+    ]
+    if assumed_stake_used:
+        lines.append(
+            "Assumed stake: 100 used where no stake was recorded "
+            "(win profit = stake * (odds - 1), loss profit = -stake)."
+        )
+    return lines
+
+
+def run_results():
+    """CLI results mode: fill blank leg_log results from the API."""
+    api_key = _get_api_key_or_warn()
+    if api_key is None:
+        return
+    lines = update_results_from_api(api_key)
+    if lines is None:
+        print("Could not update results. Check your API key and try again.")
+        return
+    for line in lines:
+        print(line)
 
 
 # --- Main ----------------------------------------------------------------
@@ -1497,6 +1958,9 @@ def main():
             return
         if mode == "prepare":
             run_prepare()
+            return
+        if mode == "results":
+            run_results()
             return
         if mode == "multi":
             run_multi()

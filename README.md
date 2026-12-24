@@ -378,6 +378,27 @@ in the `reason` field only — it does **not** change the final probability,
 because Exactly 2 is a sub-outcome of Over 1.5 and would need a separate
 3-way margin-strip treatment.
 
+### Additional markets (Telegram `/pricejson` new format)
+
+Over 1.5 remains the CLI market exactly as above. Telegram
+`/pricejson` also accepts a new row format
+(`home,away,market,odds,odds_opposite`) with these markets, each
+priced with the same Poisson xG (from `team_form.csv`), 60/40 blend,
+fair price, edge and `edge > 0.03 → consider` rule:
+
+| Market value | Meaning | Model probability |
+|---|---|---|
+| `over15` | Over 1.5 goals | P(total ≥ 2) — as before |
+| `over25` | Over 2.5 goals | P(total ≥ 3), total ~ Poisson(home_xg + away_xg) |
+| `btts` | BTTS Yes (both teams score) | (1 − P(home=0)) × (1 − P(away=0)) |
+| `home_draw_over15` | Double Chance & Over 1.5, Home or Draw | P(total ≥ 2 and home ≥ away) |
+| `draw_away_over15` | Double Chance & Over 1.5, Draw or Away | P(total ≥ 2 and away ≥ home) |
+
+`market_probability` is margin-stripped against `odds_opposite` when
+provided. When it is blank, margin stripping is not possible, so
+`market_probability = 1 / odds` is used and the `reason` says so
+explicitly.
+
 ## Output fields
 
 | Field | Meaning |
@@ -493,6 +514,31 @@ Calibration gap: 0.0000 (n/a, no completed legs)
 Total profit: 0.00
 Sample too small. Do not recalibrate yet.
 ```
+
+## Results mode (automatic results + calibration logging)
+
+CLI mode `results` (Telegram: `/results`) fills blank `result`/`profit`
+cells in `leg_log.csv` from finished football-data.org matches, using
+`FOOTBALL_DATA_API_KEY` from the environment only (missing key →
+`Missing FOOTBALL_DATA_API_KEY. Set it first, then run again.`, no
+crash). For each blank row it looks for a finished match with the same
+teams (date used as a tie-breaker where possible); rows not finished
+or not found stay blank and are counted as pending. Rows that already
+have a result are never overwritten, and the updated file is written
+to a temp file and atomically replaced.
+
+Outcomes by market: Over 1.5 wins on total goals ≥ 2 (loss ≤ 1),
+Over 2.5 on ≥ 3, BTTS Yes when both teams scored, Double Chance &
+Over 1.5 on total ≥ 2 plus the selected side not losing. Profit uses
+the row's `stake` column when present and valid, otherwise an
+**assumed stake of 100** (stated in the summary): win profit =
+`stake × (odds − 1)`, loss profit = `−stake`.
+
+The summary reports updated/pending counts, wins, losses, hit rate,
+total profit, average `final_probability` (completed legs) and the
+calibration gap — the same numbers report mode uses, so run
+`results` (or `/results`) after matches finish, then `report`. This
+records outcomes only: no staking, no bets.
 
 ## API mode (`fixtures.json`)
 
@@ -741,11 +787,12 @@ reply with the missing-key message.
 | `/prepare` | Builds `matches.csv` with 10 Championship matches from `fixtures.json` (blank odds) and asks you to fill in the odds, then send `/price` |
 | `/odds` | Saves odds you send in the message (see below) to `matches.csv`; replies `Saved X odds rows. Now send /price.` |
 | `/price` | Prices `matches.csv` + `team_form.csv`: ranked legs (probability, odds, edge, decision) plus the slip summary — the same numbers as CLI multi mode, without bankroll/save prompts |
-| `/pricejson` | Structured pricing: send odds rows like `/odds`, get back a clean JSON list (see below). Nothing is saved, staked or bet — human approval only |
+| `/pricejson` | Structured pricing: send odds rows like `/odds` (old format) or `home,away,market,odds,odds_opposite` (new format: `over15`, `over25`, `btts`, `home_draw_over15`, `draw_away_over15`), get back a clean JSON list. Nothing is saved, staked or bet — human approval only |
+| `/results` | Fills blank `leg_log.csv` results/profit from finished matches (assumed stake 100 stated when no stake column); replies with updated/pending/wins/losses/hit-rate/profit/calibration summary |
 | `/report` | Calibration report from `leg_log.csv` (same text as CLI report mode) |
 
 Any other message replies
-`Use /today, /standings, /prepare, /odds, /price, /pricejson or /report.`
+`Use /today, /standings, /prepare, /odds, /price, /pricejson, /results or /report.`
 Long replies are split automatically to fit Telegram's message limit.
 
 For `/odds`, send the command followed by one CSV row per line (no
@@ -766,8 +813,16 @@ line and the reason and leaves `matches.csv` unchanged. When every
 row is valid, the rows are saved to `matches.csv` with the header and
 the bot replies `Saved X odds rows. Now send /price.`
 
-For `/pricejson`, send the same rows after the command. All rows are
-validated first (same rules as `/odds`): if any row is invalid, the
+For `/pricejson`, send rows after the command in either format — the
+old `/odds` format
+(`home,away,odds_over,odds_under,odds_exactly_2`, Over 1.5 only) still
+works, and the new format
+(`home,away,market,odds,odds_opposite`) supports `over25`, `btts`,
+`home_draw_over15` and `draw_away_over15` as well (see "Additional
+markets" above; a row is new-format when its third field is a market
+key). All rows are validated first (same rules as `/odds`, plus
+`odds`/`odds_opposite` numeric > 1.0 with `odds_opposite` allowed
+blank): if any row is invalid, the
 bot replies with the bad line and reason, and **nothing is saved and
 nothing is priced**. If every row is valid (and both teams are in
 `team_form.csv` — run `/standings` first), the legs are priced with
@@ -800,8 +855,9 @@ rows above plus a third leg, shortened to the first item):
 ```
 
 Typical flow from chat: `/today` → `/standings` → `/odds` → `/price` →
-(after matches are played and results/profits are added to
-`leg_log.csv`) `/report`. (`/prepare` remains as an alternative way to
+(after matches finish) `/results` → `/report`. (`/pricejson` can
+replace `/odds` + `/price` when you want a structured JSON reply, and
+`/prepare` remains as an alternative way to
 scaffold a blank-odds `matches.csv` from fixtures and fill odds in the
 file directly.) Note the bot shares the folder's files with
 the CLI, so it is designed for a single personal user — anyone who can
@@ -817,6 +873,10 @@ message the bot can trigger it to rewrite `matches.csv` /
   average goals for/against per game (e.g. from standings), ignoring
   opponent strength, schedule, recent form changes, home/away splits,
   lineups and injuries — none of which are modelled yet.
+- Result matching (`results` mode / `/results`) matches by team names
+  (with the log date only as a tie-breaker — log rows carry the pricing
+  date, not the match date), so it may fail or stay pending when team
+  names differ between `leg_log.csv` and the API.
 - Goals are assumed independent Poisson — real matches have
   correlations (game state, tactics, red cards) this ignores.
 - The 60/40 blend weight and the 0.03 edge threshold are judgement

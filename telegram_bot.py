@@ -23,6 +23,8 @@ Commands:
     /pricejson send odds rows like /odds and get a clean JSON list
                of priced legs (tool-calling style; nothing is saved,
                staked or bet -- human approval only)
+    /results   fill blank leg_log.csv results/profit from finished
+               matches (existing results never overwritten)
     /report    reply with the calibration report from leg_log.csv
 
 Any other message gets a short hint listing the commands. The
@@ -52,7 +54,7 @@ MISSING_FOOTBALL_KEY_MESSAGE = (
 )
 UNKNOWN_MESSAGE = (
     "Use /today, /standings, /prepare, /odds, /price, "
-    "/pricejson or /report."
+    "/pricejson, /results or /report."
 )
 TELEGRAM_MESSAGE_LIMIT = 3500
 
@@ -141,6 +143,7 @@ def command_start():
         "/prepare - build matches.csv with 10 Championship matches\n"
         "/odds - send odds CSV rows to save matches.csv\n"
         "/pricejson - send odds rows, get a clean JSON price list\n"
+        "/results - fill blank leg_log results from finished matches\n"
         "/price - rank matches.csv legs and show the slip\n"
         "/report - calibration report from leg_log.csv"
     )
@@ -364,6 +367,60 @@ def command_odds(text):
     return f"Saved {len(rows)} odds rows. Now send /price."
 
 
+def _parse_pricejson_row(raw_line):
+    """Parse one /pricejson row in old or new format.
+
+    Old format: home,away,odds_over,odds_under,odds_exactly_2
+    validated by _parse_odds_row(). New format:
+    home,away,market,odds,odds_opposite where market is one of
+    lp.SUPPORTED_MARKETS (over15, over25, btts, home_draw_over15,
+    draw_away_over15); odds must be > 1.0 and odds_opposite blank or
+    > 1.0. A row is new-format when its 3rd field is a supported
+    market key, old-format otherwise.
+
+    Returns (kind, row, error) with kind "old"/"market"/None.
+    """
+    fields = [field.strip() for field in raw_line.split(",")]
+    if len(fields) != 5:
+        return None, None, f"expected 5 columns, got {len(fields)}"
+
+    market_key = fields[2].lower()
+    if market_key not in lp.SUPPORTED_MARKETS:
+        row, error = _parse_odds_row(raw_line)
+        return ("old" if row else None), row, error
+
+    home, away, _market, odds, odds_opposite = fields
+    if not home or not away:
+        return None, None, "home and away must not be blank"
+    if not odds:
+        return None, None, "odds must not be blank"
+    try:
+        odds_value = float(odds)
+    except ValueError:
+        return None, None, f"odds is not a number: {odds!r}"
+    if odds_value <= 1.0:
+        return None, None, f"odds must be above 1.0: {odds!r}"
+    if odds_opposite:
+        try:
+            opposite_value = float(odds_opposite)
+        except ValueError:
+            return None, None, (
+                f"odds_opposite is not a number: {odds_opposite!r}"
+            )
+        if opposite_value <= 1.0:
+            return None, None, (
+                f"odds_opposite must be above 1.0: {odds_opposite!r}"
+            )
+    row = {
+        "home": home,
+        "away": away,
+        "market": market_key,
+        "odds": odds,
+        "odds_opposite": odds_opposite,
+    }
+    return "market", row, None
+
+
 def command_pricejson(text):
     """Handle /pricejson: validate odds rows, reply with clean JSON.
 
@@ -393,7 +450,7 @@ def command_pricejson(text):
 
     rows = []
     for number, raw_line in enumerate(data_lines, start=1):
-        row, error = _parse_odds_row(raw_line)
+        kind, row, error = _parse_pricejson_row(raw_line)
         if error:
             return (
                 f"Invalid odds line {number}: {raw_line}\n"
@@ -401,11 +458,11 @@ def command_pricejson(text):
                 "Nothing saved and nothing priced. "
                 "Fix the line and send /pricejson again."
             )
-        rows.append(row)
+        rows.append((kind, row))
 
     team_form = lp.load_team_form()
     items = []
-    for row in rows:
+    for kind, row in rows:
         home_form = team_form.get(row["home"].lower())
         away_form = team_form.get(row["away"].lower())
         for team, form in (
@@ -421,27 +478,45 @@ def command_pricejson(text):
         home_xg, away_xg = lp.estimate_expected_goals(
             home_form, away_form
         )
-        odds_exactly_2 = (
-            float(row["odds_exactly_2"]) if row["odds_exactly_2"] else None
-        )
-        result = lp.build_result(
-            f"{row['home']} vs {row['away']}",
-            home_xg,
-            away_xg,
-            float(row["odds_over"]),
-            float(row["odds_under"]),
-            odds_exactly_2,
-        )
-        if result["decision"] == "consider":
-            reason = (
-                f"Edge {result['edge']:+.4f} is above the "
-                "0.03 threshold."
+        if kind == "market":
+            # New format: multi-market pricing (margin stripping only
+            # when opposite odds were provided -- reason says so).
+            result = lp.build_result_market(
+                f"{row['home']} vs {row['away']}",
+                home_xg,
+                away_xg,
+                row["market"],
+                float(row["odds"]),
+                float(row["odds_opposite"])
+                if row["odds_opposite"]
+                else None,
             )
+            reason = result["reason"]
         else:
-            reason = (
-                f"Edge {result['edge']:+.4f} is not above the "
-                "0.03 threshold."
+            # Old format: original Over 1.5 pricing, unchanged.
+            odds_exactly_2 = (
+                float(row["odds_exactly_2"])
+                if row["odds_exactly_2"]
+                else None
             )
+            result = lp.build_result(
+                f"{row['home']} vs {row['away']}",
+                home_xg,
+                away_xg,
+                float(row["odds_over"]),
+                float(row["odds_under"]),
+                odds_exactly_2,
+            )
+            if result["decision"] == "consider":
+                reason = (
+                    f"Edge {result['edge']:+.4f} is above the "
+                    "0.03 threshold."
+                )
+            else:
+                reason = (
+                    f"Edge {result['edge']:+.4f} is not above the "
+                    "0.03 threshold."
+                )
         items.append(
             {
                 "match": result["match"],
@@ -459,13 +534,35 @@ def command_pricejson(text):
     return json.dumps(items, indent=2)
 
 
+def command_results():
+    """Handle /results: fill blank leg_log results from finished matches.
+
+    Reuses leg_pricer.update_results_from_api(): existing results are
+    never overwritten, profit uses the stake column when present else
+    an assumed stake of 100 (stated in the summary), and the file is
+    replaced atomically. Records outcomes only -- no staking.
+    """
+    api_key = football_api_key()
+    if not api_key:
+        return MISSING_FOOTBALL_KEY_MESSAGE
+    lines = lp.update_results_from_api(api_key)
+    if lines is None:
+        return (
+            "Could not fetch finished matches. "
+            "Check FOOTBALL_DATA_API_KEY and try again."
+        )
+    return "\n".join(lines)
+
+
 COMMAND_HANDLERS = {
     "/start": command_start,
     "/today": command_today,
     "/standings": command_standings,
     "/prepare": command_prepare,
     "/price": command_price,
+    "/pricejson": command_pricejson,
     "/report": command_report,
+    "/results": command_results,
 }
 
 

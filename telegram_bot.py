@@ -20,6 +20,9 @@ Commands:
                all rows are validated before anything is saved
     /price     price matches.csv + team_form.csv, reply with the
                ranked table text and slip summary
+    /pricejson send odds rows like /odds and get a clean JSON list
+               of priced legs (tool-calling style; nothing is saved,
+               staked or bet -- human approval only)
     /report    reply with the calibration report from leg_log.csv
 
 Any other message gets a short hint listing the commands. The
@@ -48,7 +51,8 @@ MISSING_FOOTBALL_KEY_MESSAGE = (
     "Missing FOOTBALL_DATA_API_KEY. Set it first, then run again."
 )
 UNKNOWN_MESSAGE = (
-    "Use /today, /standings, /prepare, /odds, /price or /report."
+    "Use /today, /standings, /prepare, /odds, /price, "
+    "/pricejson or /report."
 )
 TELEGRAM_MESSAGE_LIMIT = 3500
 
@@ -136,6 +140,7 @@ def command_start():
         "/standings - Championship form table (top 10)\n"
         "/prepare - build matches.csv with 10 Championship matches\n"
         "/odds - send odds CSV rows to save matches.csv\n"
+        "/pricejson - send odds rows, get a clean JSON price list\n"
         "/price - rank matches.csv legs and show the slip\n"
         "/report - calibration report from leg_log.csv"
     )
@@ -359,6 +364,101 @@ def command_odds(text):
     return f"Saved {len(rows)} odds rows. Now send /price."
 
 
+def command_pricejson(text):
+    """Handle /pricejson: validate odds rows, reply with clean JSON.
+
+    Same row format and validation as /odds, but nothing is saved:
+    valid rows are priced immediately with leg_pricer.build_result()
+    (xG estimated from team_form.csv, teams matched case-insensitively
+    as in multi mode) and the reply is a JSON list where each item has
+    exactly: match, market, model_probability, market_probability,
+    final_probability, fair_price, bookmaker_odds, edge, decision,
+    reason. Decision is "consider" only when edge > 0.03 (the existing
+    leg_pricer threshold); reason is one short plain-English sentence.
+    This is pricing information only -- no staking, no bets, human
+    approval only.
+    """
+    data_lines = [
+        line.strip()
+        for line in text.splitlines()[1:]
+        if line.strip()
+    ]
+    if not data_lines:
+        return (
+            "Usage:\n"
+            "/pricejson\n"
+            "home,away,odds_over,odds_under,odds_exactly_2\n"
+            "One match per line; odds_exactly_2 may be blank."
+        )
+
+    rows = []
+    for number, raw_line in enumerate(data_lines, start=1):
+        row, error = _parse_odds_row(raw_line)
+        if error:
+            return (
+                f"Invalid odds line {number}: {raw_line}\n"
+                f"Reason: {error}\n"
+                "Nothing saved and nothing priced. "
+                "Fix the line and send /pricejson again."
+            )
+        rows.append(row)
+
+    team_form = lp.load_team_form()
+    items = []
+    for row in rows:
+        home_form = team_form.get(row["home"].lower())
+        away_form = team_form.get(row["away"].lower())
+        for team, form in (
+            (row["home"], home_form),
+            (row["away"], away_form),
+        ):
+            if form is None:
+                return (
+                    f"Team not found in team_form.csv: {team}\n"
+                    "Nothing priced. Run /standings first."
+                )
+
+        home_xg, away_xg = lp.estimate_expected_goals(
+            home_form, away_form
+        )
+        odds_exactly_2 = (
+            float(row["odds_exactly_2"]) if row["odds_exactly_2"] else None
+        )
+        result = lp.build_result(
+            f"{row['home']} vs {row['away']}",
+            home_xg,
+            away_xg,
+            float(row["odds_over"]),
+            float(row["odds_under"]),
+            odds_exactly_2,
+        )
+        if result["decision"] == "consider":
+            reason = (
+                f"Edge {result['edge']:+.4f} is above the "
+                "0.03 threshold."
+            )
+        else:
+            reason = (
+                f"Edge {result['edge']:+.4f} is not above the "
+                "0.03 threshold."
+            )
+        items.append(
+            {
+                "match": result["match"],
+                "market": result["market"],
+                "model_probability": result["model_probability"],
+                "market_probability": result["market_probability"],
+                "final_probability": result["final_probability"],
+                "fair_price": result["fair_price"],
+                "bookmaker_odds": result["bookmaker_odds"],
+                "edge": result["edge"],
+                "decision": result["decision"],
+                "reason": reason,
+            }
+        )
+    return json.dumps(items, indent=2)
+
+
 COMMAND_HANDLERS = {
     "/start": command_start,
     "/today": command_today,
@@ -380,10 +480,13 @@ def handle_update(token, update):
 
     command = text.split()[0].split("@")[0].lower()
     handler = COMMAND_HANDLERS.get(command)
-    if command == "/odds":
-        # /odds needs the full message text (command + CSV rows).
+    if command in ("/odds", "/pricejson"):
+        # These need the full message text (command + CSV rows).
+        handler_with_text = (
+            command_odds if command == "/odds" else command_pricejson
+        )
         try:
-            reply_text = command_odds(text)
+            reply_text = handler_with_text(text)
         except Exception as exc:  # keep the bot alive on any failure
             reply_text = f"Error: {_safe(exc, token)[:300]}"
     elif handler is None:

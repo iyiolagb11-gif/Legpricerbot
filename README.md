@@ -11,6 +11,68 @@ still entered manually).
 No external libraries are used — only the Python standard library
 (`csv`, `datetime`, `json`, `math`, `os`, `sys`, `urllib`).
 
+## Project overview
+
+A football Over 1.5 goals pricing tool with a CLI (`leg_pricer.py`)
+and a Telegram wrapper (`telegram_bot.py`, stdlib long polling) that
+share the same logic. Data files (`fixtures.json`, `team_form.csv`,
+`matches.csv`, `leg_log.csv`) are local working files and are
+git-ignored — they are never committed (see `.gitignore`).
+
+**Features**
+
+- CLI modes: `single` (price one leg), `multi` (rank `matches.csv` by
+  edge + slip builder), `report` (calibration report from
+  `leg_log.csv`), `api` (fetch next-7-days fixtures), `standings`
+  (build `team_form.csv` from a standings table), `prepare` (build
+  `matches.csv` from `fixtures.json`)
+- Telegram commands: `/today`, `/standings`, `/prepare`, `/odds`,
+  `/price`, `/report`, `/start`
+- Poisson model + margin-stripped market blend, expected-goals
+  estimator from team form, slip/stake maths, calibration reporting
+
+**Flow:** `/today` → `/standings` → `/odds` → `/price` → `/report`
+(Telegram), or the equivalent CLI modes in the same order.
+
+### Setup
+
+Requires Python 3. No packages to install (`requirements.txt` is a
+comment only — standard library exclusively).
+
+```bash
+git clone https://github.com/iyiolagb11-gif/Legpricerbot.git
+cd Legpricerbot
+python leg_pricer.py          # CLI
+python telegram_bot.py        # Telegram bot (needs TELEGRAM_BOT_TOKEN)
+```
+
+For hosting the bot as a worker (e.g. Heroku-styledynos), the
+`Procfile` runs `worker: python telegram_bot.py`.
+
+### Environment variables
+
+Secrets are read from environment variables only — never hardcode
+them in code, and never commit a real `.env` (it is git-ignored; see
+`.env.example` for placeholders). Copy the variable *names* from
+`.env.example` and set real values in your shell/hosting dashboard:
+
+| Variable | Used by | Where to get it |
+|---|---|---|
+| `FOOTBALL_DATA_API_KEY` | CLI `api`/`standings` modes, bot `/today` + `/standings` | football-data.org account token |
+| `TELEGRAM_BOT_TOKEN` | `telegram_bot.py` only | BotFather (`/newbot`) token |
+
+Note: the programs read these from the process environment directly;
+a `.env` file is **not** auto-loaded, so set the variables in the
+terminal/host that launches Python (Windows CMD/PowerShell examples
+are under "API mode" and "Telegram bot" below).
+
+> **Warning: model output is not betting advice._** Odds, edges and
+> slip/stake suggestions are calculations from a simple Poisson +
+> market-blend model on sample/manual inputs — they can be wrong.
+> **There is no automatic staking:** nothing in this project places
+> bets, connects to a bookmaker, or moves money. Any bet (or none) is
+> entirely your own manual decision and risk.
+
 ## How to run
 
 ```bash
@@ -679,10 +741,11 @@ reply with the missing-key message.
 | `/prepare` | Builds `matches.csv` with 10 Championship matches from `fixtures.json` (blank odds) and asks you to fill in the odds, then send `/price` |
 | `/odds` | Saves odds you send in the message (see below) to `matches.csv`; replies `Saved X odds rows. Now send /price.` |
 | `/price` | Prices `matches.csv` + `team_form.csv`: ranked legs (probability, odds, edge, decision) plus the slip summary — the same numbers as CLI multi mode, without bankroll/save prompts |
+| `/pricejson` | Structured pricing: send odds rows like `/odds`, get back a clean JSON list (see below). Nothing is saved, staked or bet — human approval only |
 | `/report` | Calibration report from `leg_log.csv` (same text as CLI report mode) |
 
 Any other message replies
-`Use /today, /standings, /prepare, /odds, /price or /report.`
+`Use /today, /standings, /prepare, /odds, /price, /pricejson or /report.`
 Long replies are split automatically to fit Telegram's message limit.
 
 For `/odds`, send the command followed by one CSV row per line (no
@@ -703,6 +766,39 @@ line and the reason and leaves `matches.csv` unchanged. When every
 row is valid, the rows are saved to `matches.csv` with the header and
 the bot replies `Saved X odds rows. Now send /price.`
 
+For `/pricejson`, send the same rows after the command. All rows are
+validated first (same rules as `/odds`): if any row is invalid, the
+bot replies with the bad line and reason, and **nothing is saved and
+nothing is priced**. If every row is valid (and both teams are in
+`team_form.csv` — run `/standings` first), the legs are priced with
+the existing `leg_pricer.py` maths and the reply is a clean JSON list
+only. Each item has exactly `match`, `market`, `model_probability`,
+`market_probability`, `final_probability`, `fair_price`,
+`bookmaker_odds`, `edge`, `decision`, `reason`; `decision` is
+`consider` only when `edge > 0.03`, otherwise `skip`, and `reason` is
+one short plain-English sentence. Nothing is staked or bet — pricing
+information only, human approval required.
+
+Example `/pricejson` output (actual reply for the `/odds` example
+rows above plus a third leg, shortened to the first item):
+
+```json
+[
+  {
+    "match": "Bolton Wanderers FC vs Burnley FC",
+    "market": "Over 1.5",
+    "model_probability": 0.9164,
+    "market_probability": 0.7881,
+    "final_probability": 0.8651,
+    "fair_price": 1.1559,
+    "bookmaker_odds": 1.21,
+    "edge": 0.0468,
+    "decision": "consider",
+    "reason": "Edge +0.0468 is above the 0.03 threshold."
+  }
+]
+```
+
 Typical flow from chat: `/today` → `/standings` → `/odds` → `/price` →
 (after matches are played and results/profits are added to
 `leg_log.csv`) `/report`. (`/prepare` remains as an alternative way to
@@ -714,9 +810,13 @@ message the bot can trigger it to rewrite `matches.csv` /
 
 ## Limitations
 
-- The team-form estimator is crude: it uses only each team's average
-  goals for/against per game, ignoring opponent strength, schedule,
-  injuries, and home/away splits in the form data itself.
+- Odds are entered manually (typed in single mode, edited in
+  `matches.csv`, or sent via `/odds` / `/pricejson`) — they can be
+  stale or mistyped, and the model simply trusts them.
+- The team-form estimator is crude: it uses only each team's season
+  average goals for/against per game (e.g. from standings), ignoring
+  opponent strength, schedule, recent form changes, home/away splits,
+  lineups and injuries — none of which are modelled yet.
 - Goals are assumed independent Poisson — real matches have
   correlations (game state, tactics, red cards) this ignores.
 - The 60/40 blend weight and the 0.03 edge threshold are judgement
@@ -727,5 +827,6 @@ message the bot can trigger it to rewrite `matches.csv` /
   assumes the legs are independent. The overlapping-team warning flags
   one obvious source of correlation, but correlated legs can still make
   the slip edge look better than it really is.
-- This is a pricing aid, not betting advice. Check the inputs and the
-  market before placing any bet.
+- This is a pricing aid, not betting advice and not financial advice.
+  Check the inputs and the market before placing any bet; there is no
+  automatic staking anywhere in this project.

@@ -43,6 +43,7 @@ import os
 import time
 import urllib.request
 
+import bankroll_guardrails as guardrails
 import leg_pricer as lp
 
 TELEGRAM_TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
@@ -54,7 +55,7 @@ MISSING_FOOTBALL_KEY_MESSAGE = (
 )
 UNKNOWN_MESSAGE = (
     "Use /today, /standings, /prepare, /odds, /price, "
-    "/pricejson, /results or /report."
+    "/pricejson, /stake, /results or /report."
 )
 TELEGRAM_MESSAGE_LIMIT = 3500
 
@@ -144,6 +145,7 @@ def command_start():
         "/odds - send odds CSV rows to save matches.csv\n"
         "/pricejson - send odds rows, get a clean JSON price list\n"
         "/results - fill blank leg_log results from finished matches\n"
+        "/stake - capped stake suggestion: /stake bankroll probability odds\n"
         "/price - rank matches.csv legs and show the slip\n"
         "/report - calibration report from leg_log.csv"
     )
@@ -554,6 +556,42 @@ def command_results():
     return "\n".join(lines)
 
 
+def command_stake(text):
+    """Handle /stake bankroll probability odds (e.g. /stake 20000 0.62 1.75).
+
+    Replies with the bankroll_guardrails decision: consider with a
+    capped quarter-Kelly stake, or skip with stake 0. Suggestion only
+    -- no staking is performed, human approval required.
+    """
+    usage = (
+        "Usage: /stake bankroll probability odds\n"
+        "Example: /stake 20000 0.62 1.75"
+    )
+    parts = text.split()
+    if len(parts) != 4:
+        return usage
+    try:
+        bankroll = float(parts[1])
+        probability = float(parts[2])
+        odds = float(parts[3])
+    except ValueError:
+        return f"Invalid numbers.\n{usage}"
+    if bankroll <= 0 or not 0.0 <= probability <= 1.0 or odds <= 1.0:
+        return (
+            "Bankroll must be above 0, probability between 0 and 1, "
+            f"and odds above 1.0.\n{usage}"
+        )
+
+    outcome = guardrails.suggested_stake(bankroll, probability, odds)
+    return (
+        f"Decision: {outcome['decision']}\n"
+        f"Stake: {outcome['stake']:.2f}\n"
+        f"Edge: {outcome['edge']:+.4f}\n"
+        f"Max stake: {outcome['max_stake']:.2f}\n"
+        f"Reason: {outcome['reason']}"
+    )
+
+
 COMMAND_HANDLERS = {
     "/start": command_start,
     "/today": command_today,
@@ -561,6 +599,7 @@ COMMAND_HANDLERS = {
     "/prepare": command_prepare,
     "/price": command_price,
     "/pricejson": command_pricejson,
+    "/stake": command_stake,
     "/report": command_report,
     "/results": command_results,
 }
@@ -577,11 +616,13 @@ def handle_update(token, update):
 
     command = text.split()[0].split("@")[0].lower()
     handler = COMMAND_HANDLERS.get(command)
-    if command in ("/odds", "/pricejson"):
-        # These need the full message text (command + CSV rows).
-        handler_with_text = (
-            command_odds if command == "/odds" else command_pricejson
-        )
+    if command in ("/odds", "/pricejson", "/stake"):
+        # These need the full message text (command + arguments/rows).
+        handler_with_text = {
+            "/odds": command_odds,
+            "/pricejson": command_pricejson,
+            "/stake": command_stake,
+        }[command]
         try:
             reply_text = handler_with_text(text)
         except Exception as exc:  # keep the bot alive on any failure

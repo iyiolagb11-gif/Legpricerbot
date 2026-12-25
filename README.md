@@ -789,10 +789,11 @@ reply with the missing-key message.
 | `/price` | Prices `matches.csv` + `team_form.csv`: ranked legs (probability, odds, edge, decision) plus the slip summary — the same numbers as CLI multi mode, without bankroll/save prompts |
 | `/pricejson` | Structured pricing: send odds rows like `/odds` (old format) or `home,away,market,odds,odds_opposite` (new format: `over15`, `over25`, `btts`, `home_draw_over15`, `draw_away_over15`), get back a clean JSON list. Nothing is saved, staked or bet — human approval only |
 | `/results` | Fills blank `leg_log.csv` results/profit from finished matches (assumed stake 100 stated when no stake column); replies with updated/pending/wins/losses/hit-rate/profit/calibration summary |
+| `/stake` | `/stake bankroll probability odds` — capped quarter-Kelly stake suggestion (or skip); suggestion only, no staking |
 | `/report` | Calibration report from `leg_log.csv` (same text as CLI report mode) |
 
 Any other message replies
-`Use /today, /standings, /prepare, /odds, /price, /pricejson, /results or /report.`
+`Use /today, /standings, /prepare, /odds, /price, /pricejson, /stake, /results or /report.`
 Long replies are split automatically to fit Telegram's message limit.
 
 For `/odds`, send the command followed by one CSV row per line (no
@@ -863,6 +864,43 @@ file directly.) Note the bot shares the folder's files with
 the CLI, so it is designed for a single personal user — anyone who can
 message the bot can trigger it to rewrite `matches.csv` /
 `team_form.csv`.
+
+## Bankroll guardrails (capped stake suggestions)
+
+`bankroll_guardrails.py` turns a price into a disciplined stake
+suggestion — or a skip. `suggested_stake(bankroll, probability, odds)`
+computes `edge = probability * odds - 1` and applies, in order:
+
+1. **Daily loss limit reached** (optional `daily_loss_limit` /
+   `lost_today`): `skip`, stake 0 — no chase stake.
+2. **Edge below minimum** (`min_edge`, default 0.03): `skip`, stake 0.
+3. Otherwise a **quarter-Kelly** stake
+   (`bankroll × kelly_fraction × edge/(odds−1)`, defaults
+   `kelly_fraction=0.25`), capped at `max_fraction` of bankroll
+   (default 1%) and at any remaining daily loss allowance.
+
+It returns `{decision, stake, bankroll, probability, odds, edge,
+max_stake, reason}`. Run `python bankroll_guardrails.py` for JSON
+demo examples (consider / skip / daily-loss-limit) and
+`python test_bankroll_guardrails.py` for the test suite.
+
+Telegram `/stake` wraps the same function — send bankroll,
+probability and odds:
+
+```
+/stake 20000 0.62 1.75
+```
+
+```
+Decision: consider
+Stake: 200.00
+Edge: +0.0850
+Max stake: 200.00
+Reason: Edge +0.0850 meets the 0.03 minimum; quarter-Kelly style stake capped by max stake (1% of bankroll max).
+```
+
+This is stake *suggestion* only: nothing is staked automatically, and
+any bet requires your own human approval.
 
 ## Limitations
 

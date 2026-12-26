@@ -44,7 +44,7 @@ button { font: inherit; cursor: pointer; }
 
 .bottom-nav {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   background: rgba(11, 14, 19, .94); backdrop-filter: blur(10px);
   border-top: 1px solid var(--border);
   padding: 8px 6px calc(8px + env(safe-area-inset-bottom));
@@ -211,6 +211,31 @@ button { font: inherit; cursor: pointer; }
   font-size: 13px; font-weight: 800; padding: 11px 16px;
   box-shadow: 0 8px 24px rgba(47, 124, 255, .45);
 }
+/* v2 additions */
+.live-badge { background: rgba(34,197,94,.14); color: var(--green); border-color: rgba(34,197,94,.45); }
+.pill.warn { background: rgba(245,158,11,.16); color: var(--amber); }
+.filter-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+.filter-row .select { font-size: 13px; padding: 9px 8px; margin-bottom: 0; }
+.odds-entry { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
+.odds-entry label { color: var(--muted); font-size: 12px; font-weight: 700; }
+.odds-input {
+  width: 92px; background: var(--bg); color: var(--text); font-size: 14px; font-weight: 700;
+  border: 1px solid var(--border); border-radius: 10px; padding: 7px 9px;
+}
+.odds-input:focus { outline: 2px solid rgba(47,124,255,.5); }
+.checks { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.check { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+.check.pass { background: rgba(34,197,94,.12); color: var(--green); }
+.check.fail { background: rgba(239,68,68,.12); color: var(--red); }
+.form-line { margin-bottom: 12px; }
+.slip-leg.weakest { border-color: rgba(245,158,11,.65); box-shadow: 0 0 0 1px rgba(245,158,11,.35); }
+.slip-leg.weakest-bad { border-color: rgba(239,68,68,.65); box-shadow: 0 0 0 1px rgba(239,68,68,.35); }
+.cal-row, .cal-head { display: grid; grid-template-columns: 1.2fr .6fr 1fr 1fr; gap: 6px; font-size: 12px; padding: 6px 0; border-top: 1px solid var(--border); }
+.cal-head { color: var(--muted); font-weight: 700; border-top: none; }
+.advice-good { border-color: rgba(34,197,94,.5) !important; color: var(--green) !important; background: rgba(34,197,94,.10) !important; }
+.advice-warn { border-color: rgba(245,158,11,.5) !important; color: var(--amber) !important; background: rgba(245,158,11,.10) !important; }
+.advice-bad { border-color: rgba(239,68,68,.55) !important; color: var(--red) !important; background: rgba(239,68,68,.10) !important; }
+
 .toast {
   position: fixed; left: 50%; transform: translateX(-50%); bottom: 150px; z-index: 70;
   background: #1E2632; color: var(--text); border: 1px solid var(--border);

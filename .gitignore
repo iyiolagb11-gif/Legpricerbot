@@ -6,3 +6,5 @@ leg_log.csv
 matches.csv
 team_form.csv
 *.log
+backend/results_log.json
+agent_memory.json

@@ -904,82 +904,128 @@ Reason: Edge +0.0850 meets the 0.03 minimum; quarter-Kelly style stake capped by
 This is stake *suggestion* only: nothing is staked automatically, and
 any bet requires your own human approval.
 
-## GB Leg Pricer Mini App (v1 shell)
+## GB Leg Pricer Mini App (v2: live data + principles + live health)
 
 A Telegram Mini App version of the pricer lives in `frontend/`
 (plain HTML/CSS/JavaScript, no build step) with a FastAPI backend in
-`backend/`. v1 uses realistic **sample** fixtures/odds
-(`frontend/sample_data.json`, clearly labelled SAMPLE in the UI) so
-the design can be reviewed without any API key; real football-data.org
-data replaces the sample later behind the same `GET /fixtures`
-contract, without touching the UI.
+`backend/`. v2 loads **real fixtures/results** from football-data.org
+(env-var key only, 10-minute response cache, covering the free-tier
+leagues: Premier League, Championship, La Liga, Serie A, Bundesliga,
+Ligue 1, Eredivisie, Primeira Liga, Champions League). There is no
+silent fallback to fake fixtures: with no key the UI shows
+"Connect API key to load live fixtures", and the SAMPLE label only
+appears if sample data is actually served. Team form (goals
+for/against per game, last 5 and last 10 from recent results) drives
+a simple attack/defence xG estimate vs league average, and the inputs
+behind every estimate are shown in the match detail sheet.
+Probabilities are labelled as model estimates throughout.
 
 **Run locally**
 
 ```bash
-# Frontend (static files) - terminal 1, from the repo root:
-cd frontend
-python -m http.server 8000
-# then open http://localhost:8000 in a browser (works outside Telegram too)
-
-# Backend - terminal 2:
+# Backend - terminal 1 (set keys first, see below):
 cd backend
 pip install -r requirements.txt
 uvicorn main:app --reload
 # API docs (Swagger UI) at http://127.0.0.1:8000/docs
+# The backend also serves the frontend itself at http://127.0.0.1:8000/app/
+
+# Frontend standalone - terminal 2 (optional alternative):
+cd frontend
+python -m http.server 8080
+# then open http://localhost:8080 (it talks to the backend on :8000)
 ```
 
-Backend endpoints: `GET /health`, `GET /fixtures` (sample data),
+Set secrets in the shell that launches the backend (PowerShell:
+`$env:FOOTBALL_DATA_API_KEY = "..."`; CMD: `set FOOTBALL_DATA_API_KEY=...`).
+`ODDS_API_KEY` is optional — without it, odds are entered manually in
+the UI (see below) and legs without odds show probability + fair
+price only, verdict **"needs odds"**; odds are never invented. Every
+priced leg shows its odds source and time.
+
+Backend endpoints: `GET /health`, `GET /fixtures?date=`,
+`GET /legs?date=` (priced legs with principles checks),
 `POST /price-leg` (`{probability, odds}` or `{home_xg, away_xg,
-market, odds}`), `POST /build-slip` (combined maths or GB Rules
-building from candidates). Backend tests (pricing maths incl. the
-0.84 @ 1.17 → skip example):
+market, odds}`; odds optional → "needs odds"), `POST /build-slip`
+(combined maths or GB Rules building, main/lottery mode),
+`POST /slips` + `GET /live?slip_id=` (live leg health, polled every
+60s by the UI), `POST /log` + `GET /log` (finished-legs log +
+calibration: hit rate, Brier score, probability bands). Backend tests
+(pricing, principles filters, weakest-leg removal, target-not-forced,
+live leg-health states, calibration maths):
 
 ```bash
 cd backend
 python test_pricing.py
 ```
 
-**Screens** (bottom nav: Today · Top Legs · Slip Builder · My Slip,
-plus a floating slip badge with leg count + combined odds):
+**Screens** (bottom nav: Today · Top Legs · Slip Builder · My Slip ·
+Live, plus a floating slip badge with leg count + combined odds):
 
-- **Today** — Yesterday/Today/Tomorrow strip, league chips, fixtures
-  grouped by league; each match shows its best-priced market edge.
-  Tapping a match opens a detail sheet with every market (odds,
-  probability, fair price, edge, verdict + reason); skip markets are
-  greyed with the reason visible.
-- **Top Legs** — all legs ranked by **edge descending** (not
-  confidence), probability ring per leg, and an honest header (legs
-  priced today / legs that qualify / average qualifying edge — no
-  fake win-rate numbers).
+- **Today** — Yesterday/Today/Tomorrow strip, league chips, live
+  fixtures grouped by league; each match shows its best-priced market
+  edge (or "needs odds"). Tapping a match opens a detail sheet with
+  the form/xG inputs behind the estimate and every market (odds —
+  editable manual entry per leg —, probability, fair price, edge,
+  verdict + reason, and the principles checks it passes/fails); skip
+  markets are greyed with the reason visible.
+- **Top Legs** ("Today's Legs") — qualifying legs ranked by **edge
+  descending** (not confidence), filterable by market / league /
+  kickoff window, selectable up to 30, probability ring per leg, and
+  an honest header (legs priced today / legs that qualify / average
+  qualifying edge — no fake win-rate numbers).
 - **Slip Builder** — day, markets (default Over 1.5 only), league,
-  leg count *or* target odds, GB Rules preset (total-goals preferred,
-  one leg per match, qualifying legs only, target never forced: *"Only
-  N legs qualify — target not forced"*).
-- **My Slip** — legs with remove buttons, combined odds/probability,
+  leg count (up to 30) *or* target odds, main vs lottery mode, GB
+  Rules preset (total-goals preferred over BTTS/team-goals unless BTTS
+  odds are clearly much better, no straight win on shaky teams —
+  Double Chance offered instead, one leg per match, qualifying legs
+  only, props like fouls/throw-ins never offered, target never
+  forced: *"Only N legs qualify — target not forced"*).
+- **My Slip** — legs with remove buttons, weakest leg flagged
+  amber/red with one-tap remove-weakest, combined odds/probability,
   break-even probability, slip edge, bankroll input + capped stake
-  suggestion (max 2% per slip, 0 when slip edge ≤ 0), overlapping-match
-  warning, Copy slip (plain text) and Clear. Persisted in
-  `localStorage`. Note shown in-app: booking codes are created on the
-  bookmaker site — the slip is priced and ready to enter, never bet
-  for you.
+  suggestion (main slip max 2%, lottery slips labelled separately with
+  a tiny stake, 0 when slip edge ≤ 0), overlapping-match warning,
+  Copy slip and Share (Telegram) buttons, Clear, and "Save for live
+  tracking". Persisted in `localStorage`. Note shown in-app: booking
+  codes are created on the bookmaker site — the slip is priced and
+  ready to enter, never bet for you.
+- **Live** — for a saved slip: scores polled every 60 seconds, each
+  leg labelled landed / on track / weakening / in danger / dead with
+  minute and score (e.g. Over 1.5 at 0-0 after 70' = in danger; 1-0
+  after 80' = weakening; landed legs locked), plus overall slip
+  advice (hold / consider cash-out / dead) naming the problem leg.
+  Advice only — never auto cash-out, never place or modify a bet.
+  Finished legs can be saved to the results log, and the calibration
+  card shows hit rate by probability band and Brier score so the
+  model improves honestly over time.
 
-**Opening it as a Telegram Mini App later**
+**Deploying, and opening it as a Telegram Mini App**
 
-1. Host `frontend/` on any HTTPS static host (GitHub Pages, Netlify,
-   Cloudflare Pages, …) — Telegram requires HTTPS for Mini Apps.
-2. In Telegram, open **@BotFather** → `/setmenubutton` → choose your
-   bot → enter the HTTPS URL of the hosted frontend. The bot chat then
-   shows a menu button that opens the Mini App.
-3. The app calls `Telegram.WebApp.ready()` / `expand()` and uses
-   `themeParams` when available, guarded so it also works in a normal
-   browser.
+1. **Frontend (Vercel or any static host):** deploy the `frontend/`
+   folder as a static site (Vercel: import the repo and set the
+   root directory to `frontend`, or any static host serving those
+   files over HTTPS — Telegram requires HTTPS for Mini Apps). For
+   same-origin serving, the FastAPI backend also mounts the frontend
+   at `/app`.
+2. **Backend:** run `uvicorn main:app` from `backend/` on any Python
+   host (Render/Railway/Fly/your own server), with
+   `FOOTBALL_DATA_API_KEY` (and optionally `ODDS_API_KEY`) set in the
+   host's environment settings — never in code or the repo.
+3. In Telegram, open **@BotFather** → `/setmenubutton` → choose your
+   bot → enter the HTTPS URL of the hosted frontend (e.g.
+   `https://your-frontend.vercel.app/`). The bot chat then shows a
+   menu button that opens the Mini App.
+4. The app calls `Telegram.WebApp.ready()` / `expand()` and uses
+   `themeParams` when available, guarded so it works in a normal
+   browser too; if the backend is down it shows a clear error state.
 
-**Environment variables:** v1 sample mode needs none. For real data
-later, the backend will read `FOOTBALL_DATA_API_KEY` (fixtures) and
-`TELEGRAM_BOT_TOKEN` (bot) from the environment only — see the
+**Environment variables:** `FOOTBALL_DATA_API_KEY` (live fixtures,
+form and live scores), `ODDS_API_KEY` (optional odds API; without it
+odds are manual-only and legs show "needs odds"), and
+`TELEGRAM_BOT_TOKEN` (the Telegram bot) — environment only, see the
 environment-variables table near the top of this README; never commit
-a real `.env`.
+a real `.env`. No keys exist in frontend code.
 
 ## Limitations
 

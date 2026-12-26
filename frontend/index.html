@@ -13,10 +13,10 @@
       <h1>GB Leg Pricer</h1>
       <p class="tagline">Positive-edge legs only. No filler, no forcing.</p>
     </div>
-    <span class="sample-badge" title="Sample data for design review">SAMPLE</span>
+    <span class="sample-badge hidden" id="dataBadge" title="Data source">SAMPLE</span>
   </header>
 
-  <p class="sample-note">Sample data — fixtures, xG and odds are illustrative, not live. Probabilities are estimates.</p>
+  <p class="sample-note" id="dataNote">Probabilities are model estimates, not certainties.</p>
 
   <main>
     <!-- Today -->
@@ -29,6 +29,15 @@
     <!-- Top Legs -->
     <section class="screen" id="screen-top">
       <div class="stats-card" id="topStats"></div>
+      <div class="filter-row">
+        <select id="topMarketFilter" class="select" aria-label="Filter by market"></select>
+        <select id="topLeagueFilter" class="select" aria-label="Filter by league"></select>
+        <select id="topKickoffFilter" class="select" aria-label="Filter by kickoff window">
+          <option value="all" selected>Any kickoff</option>
+          <option value="early">Early (before 16:00)</option>
+          <option value="evening">Evening (16:00+)</option>
+        </select>
+      </div>
       <div id="topLegs"></div>
     </section>
 
@@ -61,7 +70,12 @@
           <label><input type="radio" name="builderMode" value="count" checked> Number of legs</label>
           <label><input type="radio" name="builderMode" value="target"> Target odds</label>
         </div>
-        <input id="builderCount" class="input" type="number" min="1" max="12" value="3" inputmode="numeric" aria-label="Number of legs">
+        <input id="builderCount" class="input" type="number" min="1" max="30" value="3" inputmode="numeric" aria-label="Number of legs">
+        <span class="field-label">Slip mode</span>
+        <div class="segmented" role="radiogroup" aria-label="Slip mode">
+          <label><input type="radio" name="slipMode" value="main" checked> Main slip (max 2%)</label>
+          <label><input type="radio" name="slipMode" value="lottery"> Lottery (tiny stake)</label>
+        </div>
         <input id="builderTarget" class="input hidden" type="number" min="1.01" step="0.1" value="5.0" inputmode="decimal" aria-label="Target combined odds">
 
         <button id="buildButton" class="primary-btn">Build slip</button>
@@ -73,6 +87,11 @@
     <section class="screen" id="screen-slip">
       <div id="buildNotice"></div>
       <div id="slipBody"></div>
+    </section>
+
+    <!-- Live -->
+    <section class="screen" id="screen-live">
+      <div id="liveBody"></div>
     </section>
   </main>
 
@@ -94,10 +113,11 @@
 
   <!-- Bottom navigation -->
   <nav class="bottom-nav" aria-label="Main">
-    <button type="button" data-screen="today" class="nav-btn active">Today</button>
-    <button type="button" data-screen="top">Top Legs</button>
-    <button type="button" data-screen="builder">Slip Builder</button>
-    <button type="button" data-screen="slip">My Slip</button>
+    <button type="button" class="nav-btn active" data-screen="today">Today</button>
+    <button type="button" class="nav-btn" data-screen="top">Top Legs</button>
+    <button type="button" class="nav-btn" data-screen="builder">Slip Builder</button>
+    <button type="button" class="nav-btn" data-screen="slip">My Slip</button>
+    <button type="button" class="nav-btn" data-screen="live">Live</button>
   </nav>
 
   <script src="app.js"></script>

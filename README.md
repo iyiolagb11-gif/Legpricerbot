@@ -26,6 +26,8 @@ git-ignored — they are never committed (see `.gitignore`).
   `leg_log.csv`), `api` (fetch next-7-days fixtures), `standings`
   (build `team_form.csv` from a standings table), `prepare` (build
   `matches.csv` from `fixtures.json`)
+- Telegram Mini App shell in `frontend/` + FastAPI backend in
+  `backend/` (sample data v1; see "GB Leg Pricer Mini App" below)
 - Telegram commands: `/today`, `/standings`, `/prepare`, `/odds`,
   `/price`, `/report`, `/start`
 - Poisson model + margin-stripped market blend, expected-goals
@@ -901,6 +903,83 @@ Reason: Edge +0.0850 meets the 0.03 minimum; quarter-Kelly style stake capped by
 
 This is stake *suggestion* only: nothing is staked automatically, and
 any bet requires your own human approval.
+
+## GB Leg Pricer Mini App (v1 shell)
+
+A Telegram Mini App version of the pricer lives in `frontend/`
+(plain HTML/CSS/JavaScript, no build step) with a FastAPI backend in
+`backend/`. v1 uses realistic **sample** fixtures/odds
+(`frontend/sample_data.json`, clearly labelled SAMPLE in the UI) so
+the design can be reviewed without any API key; real football-data.org
+data replaces the sample later behind the same `GET /fixtures`
+contract, without touching the UI.
+
+**Run locally**
+
+```bash
+# Frontend (static files) - terminal 1, from the repo root:
+cd frontend
+python -m http.server 8000
+# then open http://localhost:8000 in a browser (works outside Telegram too)
+
+# Backend - terminal 2:
+cd backend
+pip install -r requirements.txt
+uvicorn main:app --reload
+# API docs (Swagger UI) at http://127.0.0.1:8000/docs
+```
+
+Backend endpoints: `GET /health`, `GET /fixtures` (sample data),
+`POST /price-leg` (`{probability, odds}` or `{home_xg, away_xg,
+market, odds}`), `POST /build-slip` (combined maths or GB Rules
+building from candidates). Backend tests (pricing maths incl. the
+0.84 @ 1.17 → skip example):
+
+```bash
+cd backend
+python test_pricing.py
+```
+
+**Screens** (bottom nav: Today · Top Legs · Slip Builder · My Slip,
+plus a floating slip badge with leg count + combined odds):
+
+- **Today** — Yesterday/Today/Tomorrow strip, league chips, fixtures
+  grouped by league; each match shows its best-priced market edge.
+  Tapping a match opens a detail sheet with every market (odds,
+  probability, fair price, edge, verdict + reason); skip markets are
+  greyed with the reason visible.
+- **Top Legs** — all legs ranked by **edge descending** (not
+  confidence), probability ring per leg, and an honest header (legs
+  priced today / legs that qualify / average qualifying edge — no
+  fake win-rate numbers).
+- **Slip Builder** — day, markets (default Over 1.5 only), league,
+  leg count *or* target odds, GB Rules preset (total-goals preferred,
+  one leg per match, qualifying legs only, target never forced: *"Only
+  N legs qualify — target not forced"*).
+- **My Slip** — legs with remove buttons, combined odds/probability,
+  break-even probability, slip edge, bankroll input + capped stake
+  suggestion (max 2% per slip, 0 when slip edge ≤ 0), overlapping-match
+  warning, Copy slip (plain text) and Clear. Persisted in
+  `localStorage`. Note shown in-app: booking codes are created on the
+  bookmaker site — the slip is priced and ready to enter, never bet
+  for you.
+
+**Opening it as a Telegram Mini App later**
+
+1. Host `frontend/` on any HTTPS static host (GitHub Pages, Netlify,
+   Cloudflare Pages, …) — Telegram requires HTTPS for Mini Apps.
+2. In Telegram, open **@BotFather** → `/setmenubutton` → choose your
+   bot → enter the HTTPS URL of the hosted frontend. The bot chat then
+   shows a menu button that opens the Mini App.
+3. The app calls `Telegram.WebApp.ready()` / `expand()` and uses
+   `themeParams` when available, guarded so it also works in a normal
+   browser.
+
+**Environment variables:** v1 sample mode needs none. For real data
+later, the backend will read `FOOTBALL_DATA_API_KEY` (fixtures) and
+`TELEGRAM_BOT_TOKEN` (bot) from the environment only — see the
+environment-variables table near the top of this README; never commit
+a real `.env`.
 
 ## Limitations
 

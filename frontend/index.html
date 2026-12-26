@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>GB Leg Pricer</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div>
+      <h1>GB Leg Pricer</h1>
+      <p class="tagline">Positive-edge legs only. No filler, no forcing.</p>
+    </div>
+    <span class="sample-badge" title="Sample data for design review">SAMPLE</span>
+  </header>
+
+  <p class="sample-note">Sample data — fixtures, xG and odds are illustrative, not live. Probabilities are estimates.</p>
+
+  <main>
+    <!-- Today -->
+    <section class="screen active" id="screen-today">
+      <div class="date-strip" id="dateStrip" role="tablist" aria-label="Day"></div>
+      <div class="chips" id="leagueChips" aria-label="League filter"></div>
+      <div id="todayMatches"></div>
+    </section>
+
+    <!-- Top Legs -->
+    <section class="screen" id="screen-top">
+      <div class="stats-card" id="topStats"></div>
+      <div id="topLegs"></div>
+    </section>
+
+    <!-- Slip Builder -->
+    <section class="screen" id="screen-builder">
+      <div class="card builder-card">
+        <h2>Build a slip — GB Rules</h2>
+        <ul class="rules-list">
+          <li>Total-goals markets preferred over team-goals markets</li>
+          <li>One leg per match</li>
+          <li>No negative-edge legs — only edge ≥ 3% qualifies</li>
+          <li>No forcing: if the target can't be reached, the slip is shorter and says so</li>
+        </ul>
+
+        <label class="field-label" for="builderDay">Day</label>
+        <select id="builderDay" class="select">
+          <option value="today" selected>Today</option>
+          <option value="tomorrow">Tomorrow</option>
+          <option value="yesterday">Yesterday</option>
+        </select>
+
+        <span class="field-label">Markets</span>
+        <div class="check-grid" id="builderMarkets"></div>
+
+        <label class="field-label" for="builderLeague">League</label>
+        <select id="builderLeague" class="select"></select>
+
+        <span class="field-label">Build by</span>
+        <div class="segmented" role="radiogroup" aria-label="Build by">
+          <label><input type="radio" name="builderMode" value="count" checked> Number of legs</label>
+          <label><input type="radio" name="builderMode" value="target"> Target odds</label>
+        </div>
+        <input id="builderCount" class="input" type="number" min="1" max="12" value="3" inputmode="numeric" aria-label="Number of legs">
+        <input id="builderTarget" class="input hidden" type="number" min="1.01" step="0.1" value="5.0" inputmode="decimal" aria-label="Target combined odds">
+
+        <button id="buildButton" class="primary-btn">Build slip</button>
+        <p id="builderMessage" class="builder-message hidden"></p>
+      </div>
+    </section>
+
+    <!-- My Slip -->
+    <section class="screen" id="screen-slip">
+      <div id="buildNotice"></div>
+      <div id="slipBody"></div>
+    </section>
+  </main>
+
+  <!-- Floating slip badge -->
+  <button id="slipBadge" class="slip-badge hidden" type="button">
+    <span id="slipBadgeText">Slip · 0 legs</span>
+  </button>
+
+  <!-- Match detail sheet -->
+  <div id="detailOverlay" class="overlay hidden">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+      <div class="sheet-handle"></div>
+      <div id="detailContent"></div>
+      <button id="detailClose" class="ghost-btn" type="button">Close</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <!-- Bottom navigation -->
+  <nav class="bottom-nav" aria-label="Main">
+    <button type="button" data-screen="today" class="nav-btn active">Today</button>
+    <button type="button" data-screen="top">Top Legs</button>
+    <button type="button" data-screen="builder">Slip Builder</button>
+    <button type="button" data-screen="slip">My Slip</button>
+  </nav>
+
+  <script src="app.js"></script>
+</body>
+</html>
